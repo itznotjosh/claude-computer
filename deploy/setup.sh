@@ -39,8 +39,11 @@ install_compose_plugins() {
       "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$(uname -m)"
     $SUDO chmod +x "$dir/docker-compose"
   fi
-  if ! $SUDO docker buildx version >/dev/null 2>&1; then
-    say "Installing docker buildx"
+  # Compose builds need buildx >= 0.17; Amazon Linux bundles an older one.
+  local have
+  have=$($SUDO docker buildx version 2>/dev/null | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' | head -1 | tr -d v)
+  if [ -z "$have" ] || [ "$(printf '%s\n0.17.0\n' "$have" | sort -V | head -1)" != "0.17.0" ]; then
+    say "Installing docker buildx (found: ${have:-none})"
     local v
     v=$(curl -fsSL https://api.github.com/repos/docker/buildx/releases/latest | grep -m1 '"tag_name"' | cut -d'"' -f4)
     $SUDO curl -fsSL -o "$dir/docker-buildx" \
