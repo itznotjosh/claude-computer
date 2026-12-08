@@ -1,0 +1,109 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Claude Computer: an Amazon Linux 2023 EC2 instance running a cloud desktop
+  with Chrome that Claude operates through an MCP connector.
+
+Parameters:
+  AccessToken:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    AllowedPattern: "[A-Za-z0-9]+"
+    Description: Secret token for the connector URL (letters and digits, 32+). Anyone with it controls the computer.
+  AnthropicApiKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Optional. Needed only for delegate_task; can also be set later from chat with the configure tool.
+  InstanceType:
+    Type: String
+    Default: t3.medium
+    AllowedValues: [t3.small, t3.medium, t3.large, t3.xlarge]
+  DiskSizeGB:
+    Type: Number
+    Default: 30
+    MinValue: 20
+  RepoUrl:
+    Type: String
+    Default: https://github.com/itznotjosh/claude-computer.git
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Claude Computer - HTTPS 443 plus 80 for the certificate
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0 }
+      Tags: [{ Key: Name, Value: claude-computer }]
+
+  # Shell access without SSH keys: EC2 console > Connect > Session Manager.
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref Role]
+
+  PublicIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags: [{ Key: Name, Value: claude-computer }]
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      SecurityGroupIds: [!GetAtt SecurityGroup.GroupId]
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: !Ref DiskSizeGB, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+      # IMDSv2 only, hop limit 1: the desktop container (and web pages in it)
+      # cannot reach the instance metadata service.
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      Tags: [{ Key: Name, Value: claude-computer }]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -e
+          dnf install -y -q git
+          rm -rf /tmp/cc && git clone --depth 1 "${RepoUrl}" /tmp/cc
+          REPO="${RepoUrl}" PUBLIC_IP="${PublicIP}" \
+          INIT_MCP_TOKEN="${AccessToken}" INIT_ANTHROPIC_API_KEY="${AnthropicApiKey}" \
+            bash /tmp/cc/deploy/bootstrap.sh
+
+  IPAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt PublicIP.AllocationId
+      InstanceId: !Ref Instance
+
+Outputs:
+  PublicIP:
+    Value: !Ref PublicIP
+  Domain:
+    Description: HTTPS hostname. Connector URL is https://DOMAIN/<AccessToken>/mcp
+    Value: !Join ["", [!Join ["-", !Split [".", !Ref PublicIP]], ".sslip.io"]]
+  InstanceId:
+    Value: !Ref Instance
+  SetupLog:
+    Description: Follow setup (~5-8 min) via Session Manager
+    Value: sudo tail -f /var/log/claude-computer-bootstrap.log

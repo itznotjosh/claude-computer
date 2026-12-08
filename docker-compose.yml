@@ -1,0 +1,38 @@
+services:
+  computer:
+    build: .
+    image: claude-computer:latest
+    platform: linux/amd64          # Google Chrome ships for amd64 only
+    restart: unless-stopped
+    env_file: .env
+    shm_size: 2gb                  # Chrome needs a large /dev/shm
+    security_opt:
+      - seccomp=unconfined         # lets Chrome use its own sandbox
+    ports:
+      # Bound to localhost on the host; the public way in is Caddy (HTTPS + token).
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:6080:6080"
+    volumes:
+      - home:/home/claude          # Chrome profile, logins, downloads, task logs
+      - ./control:/control         # requests to the host: update, restart, settings
+
+  caddy:
+    image: caddy:2
+    profiles: ["public"]           # only on a cloud VM
+    restart: unless-stopped
+    depends_on: [computer]
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN}
+      MCP_TOKEN: ${MCP_TOKEN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  home: {}
+  caddy_data: {}
+  caddy_config: {}

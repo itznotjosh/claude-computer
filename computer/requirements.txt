@@ -1,0 +1,6 @@
+mcp>=1.20,<2
+anthropic>=0.70
+uvicorn>=0.30
+anyio>=4
+mss>=9
+pillow>=10

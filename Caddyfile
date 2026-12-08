@@ -1,0 +1,17 @@
+# Public HTTPS. Certificates come from Let's Encrypt automatically.
+# Everything lives behind the secret token:
+#   https://DOMAIN/<TOKEN>/mcp             MCP endpoint (Claude connector)
+#   https://DOMAIN/<TOKEN>/view/vnc.html   live viewer (also needs the VNC password)
+{$DOMAIN} {
+	encode gzip
+
+	handle_path /{$MCP_TOKEN}/view/* {
+		reverse_proxy computer:6080
+	}
+
+	handle {
+		reverse_proxy computer:8000 {
+			flush_interval -1
+		}
+	}
+}

@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# claude-pc: run and watch your Claude computer from your Mac.
+#
+#   claude-pc deploy root@203.0.113.7   set up a cloud VM and print the connector URL
+#   claude-pc local                     run it on this Mac instead (Docker Desktop)
+#   claude-pc view                      open the live viewer (watch, or take over)
+#   claude-pc url                       print the connector URL again
+#   claude-pc status | logs | restart | stop | start | update | ssh
+#   claude-pc screenshot                save and open a screenshot
+#   claude-pc set-key                   save an Anthropic API key (for delegate_task)
+#   claude-pc rotate-token              new access token (old connector URL stops working)
+set -euo pipefail
+
+SRC="$(cd "$(dirname "$(readlink "$0" 2>/dev/null || echo "$0")")" && pwd)"
+CONF_DIR="$HOME/.claude-pc"
+CONF="$CONF_DIR/config"
+REMOTE_DIR="claude-computer"
+VIEW_PORT="${CLAUDE_PC_VIEW_PORT:-16080}"
+
+say() { printf '\033[1;36m==>\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[1;31mError:\033[0m %s\n' "$*" >&2; exit 1; }
+open_url() { if command -v open >/dev/null; then open "$1"; else xdg-open "$1" >/dev/null 2>&1 || echo "$1"; fi; }
+
+load() {
+  [ -f "$CONF" ] || die "No computer yet. Run: claude-pc deploy user@host   (or: claude-pc local)"
+  # shellcheck disable=SC1090
+  . "$CONF"
+}
+save() { mkdir -p "$CONF_DIR"; printf 'TARGET=%q\n' "$1" > "$CONF"; chmod 600 "$CONF"; }
+
+is_local() { [ "$TARGET" = local ]; }
+
+# Run a shell command where the computer lives (in its project folder).
+on_host() {
+  if is_local; then (cd "$SRC" && bash -c "$1"); else ssh -o ServerAliveInterval=30 "$TARGET" "cd ~/$REMOTE_DIR && $1"; fi
+}
+compose() {
+  if is_local; then on_host "docker compose $*"
+  else on_host "if docker info >/dev/null 2>&1; then D=docker; else D='sudo docker'; fi; \$D compose --profile public $*"; fi
+}
+env_val() { on_host "grep '^$1=' .env | head -1 | cut -d= -f2-"; }
+
+connector_url() {
+  local token; token=$(env_val MCP_TOKEN)
+  if is_local; then echo "http://localhost:8000/$token/mcp"
+  else echo "https://$(env_val DOMAIN)/$token/mcp"; fi
+}
+
+sync_code() {
+  say "Copying claude-computer to $TARGET"
+  ssh "$TARGET" "mkdir -p ~/$REMOTE_DIR"
+  rsync -az --delete --exclude .env --exclude .git --exclude '__pycache__' \
+    "$SRC/" "$TARGET:$REMOTE_DIR/"
+}
+
+print_next_steps() {
+  local url=$1
+  cat <<EOF
+
+Your Claude computer is running.
+
+Connector URL (secret: it gives full control of the computer):
+  $url
+
+EOF
+  if is_local; then
+    cat <<EOF
+Running locally: add it to Claude Desktop or Claude Code, e.g.
+  claude mcp add --transport http claude-computer "$url"
+(claude.ai on the web can't reach localhost; use 'claude-pc deploy' for that.)
+EOF
+  else
+    cat <<EOF
+Add it to Claude:
+  claude.ai -> Settings -> Connectors -> Add custom connector
+  Name: Claude Computer    URL: (the connector URL above)
+Then enable it in your "Claude Cloud Agent" project and ask, e.g.
+  "Open netflix.com and start creating an account for me."
+EOF
+  fi
+  echo
+  echo "Watch or take over:  claude-pc view"
+}
+
+cmd=${1:-help}; shift || true
+case "$cmd" in
+  deploy)
+    TARGET=${1:-}; [ -n "$TARGET" ] || die "Usage: claude-pc deploy user@host"
+    command -v rsync >/dev/null || die "rsync is required"
+    save "$TARGET"
+    sync_code
+    say "Setting up the VM (installs Docker if needed)"
+    out=$(printf %s "${ANTHROPIC_API_KEY:-}" | ssh "$TARGET" "bash ~/$REMOTE_DIR/deploy/setup.sh" | tee /dev/stderr)
+    url=$(printf '%s\n' "$out" | grep '^CONNECTOR_URL=' | tail -1 | cut -d= -f2-)
+    print_next_steps "$url"
+    ;;
+  local)
+    save local; load
+    printf %s "${ANTHROPIC_API_KEY:-}" | (cd "$SRC" && bash deploy/setup.sh --local) >/dev/null
+    print_next_steps "$(connector_url)"
+    ;;
+  update)
+    load
+    if is_local; then compose "up -d --build computer"
+    else sync_code; compose "up -d --build"; fi
+    ;;
+  view)
+    load
+    pw=$(env_val VNC_PASSWORD)
+    if is_local; then port=6080
+    else
+      port=$VIEW_PORT
+      if ! nc -z localhost "$port" 2>/dev/null; then
+        say "Opening a secure tunnel to $TARGET"
+        ssh -f -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+          -L "$port:127.0.0.1:6080" "$TARGET"
+        sleep 1
+      fi
+    fi
+    url="http://localhost:$port/vnc.html?autoconnect=1&resize=scale&reconnect=1&password=$pw"
+    say "Opening the live viewer. Click into it to take over; Claude sees the same screen."
+    open_url "$url"
+    echo "$url"
+    ;;
+  url)        load; connector_url ;;
+  status)     load; compose "ps"; on_host "curl -fsS http://127.0.0.1:8000/health && echo ' (MCP server healthy)'" ;;
+  logs)       load; compose "logs --tail=${1:-100} -f computer" ;;
+  restart)    load; compose "restart computer" ;;
+  stop)       load; compose "stop" ;;
+  start)      load; compose "start" ;;
+  ssh)        load; is_local && die "It runs on this Mac."; exec ssh "$TARGET" ;;
+  screenshot)
+    load
+    f="$HOME/Desktop/claude-computer-$(date +%Y%m%d-%H%M%S).png"
+    compose "exec -T -u claude computer /opt/venv/bin/python /opt/computer/shot.py" > "$f"
+    say "Saved $f"; open_url "$f"
+    ;;
+  set-key)
+    load
+    key=${ANTHROPIC_API_KEY:-}
+    if [ -z "$key" ]; then read -r -s -p "Anthropic API key: " key; echo; fi
+    [ -n "$key" ] || die "No key given."
+    if is_local; then printf %s "$key" | (cd "$SRC" && bash deploy/setup.sh --local) >/dev/null
+    else printf %s "$key" | ssh "$TARGET" "bash ~/$REMOTE_DIR/deploy/setup.sh" >/dev/null; fi
+    say "Saved. delegate_task is ready."
+    ;;
+  rotate-token)
+    load
+    on_host "sed -i.bak 's/^MCP_TOKEN=.*/MCP_TOKEN=$(openssl rand -hex 24)/' .env && rm -f .env.bak"
+    compose "up -d --force-recreate computer" >/dev/null
+    say "New connector URL (update it in claude.ai -> Settings -> Connectors):"
+    connector_url
+    ;;
+  help|-h|--help|*)
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+esac
