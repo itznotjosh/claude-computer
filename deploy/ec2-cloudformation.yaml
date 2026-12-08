@@ -18,7 +18,8 @@ Parameters:
   InstanceType:
     Type: String
     Default: t3.medium
-    AllowedValues: [t3.small, t3.medium, t3.large, t3.xlarge]
+    AllowedValues: [t3.small, t3.medium, t3.large, t3.xlarge, c7i-flex.large, m7i-flex.large]
+    Description: On an AWS Free plan account use c7i-flex.large or m7i-flex.large (t3.medium is not allowed there).
   DiskSizeGB:
     Type: Number
     Default: 30
