@@ -45,7 +45,10 @@ install_compose_plugins() {
   if [ -z "$have" ] || [ "$(printf '%s\n0.17.0\n' "$have" | sort -V | head -1)" != "0.17.0" ]; then
     say "Installing docker buildx (found: ${have:-none})"
     local v
-    v=$(curl -fsSL https://api.github.com/repos/docker/buildx/releases/latest | grep -m1 '"tag_name"' | cut -d'"' -f4)
+    # The "latest" page redirects to .../releases/tag/vX.Y.Z
+    v=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/docker/buildx/releases/latest)
+    v=${v##*/}
+    case "$v" in v[0-9]*) ;; *) v=v0.19.3 ;; esac   # fallback: a known good release
     $SUDO curl -fsSL -o "$dir/docker-buildx" \
       "https://github.com/docker/buildx/releases/download/$v/buildx-$v.linux-$arch"
     $SUDO chmod +x "$dir/docker-buildx"
